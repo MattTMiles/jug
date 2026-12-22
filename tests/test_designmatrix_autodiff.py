@@ -283,11 +283,12 @@ def test_ddk_ecliptic_proper_motion_aliases_are_traceable():
         assert np.linalg.norm(col) > 0.0, f"{name} column is all-zero -> ecliptic PM alias not traced"
 
 
-def test_dd_orthometric_fit_is_rejected():
+@pytest.mark.parametrize("model,ok", [("DDH", True), ("DD", True), ("DDS", False)])
+def test_dd_orthometric_fit_support(model, ok):
     from jug.fitting.binary_delay_plan import resolve_binary_structure
 
     ref = dict(
-        BINARY="DDH",
+        BINARY=model,
         A1=10.0,
         PB=5.0,
         T0=55000.0,
@@ -296,8 +297,13 @@ def test_dd_orthometric_fit_is_rejected():
         H3=5e-8,
         STIG=0.7,
     )
-    with pytest.raises(NotImplementedError):
-        resolve_binary_structure(ref, ["A1", "H3"])
+    if ok:
+        assert resolve_binary_structure(ref, ["A1", "H3"]).ortho_ref["stig"] == 0.7
+        with pytest.raises(ValueError, match="STIG"):
+            resolve_binary_structure({**ref, "STIG": 0.0}, ["A1", "H3"])
+    else:
+        with pytest.raises(NotImplementedError):
+            resolve_binary_structure(ref, ["A1", "H3"])
 
 
 def test_epoch_in_fit_params_raises():

@@ -38,8 +38,18 @@ def test_default_gls_reaches_strict_reference(monkeypatch):
         assert np.std(noise_d) * 1e3 < 0.01
 
 
-def test_rejected_gls_trials_retain_current_state(monkeypatch):
+@pytest.mark.parametrize("strict", [True, False])
+def test_rejected_gls_trials_retain_current_state(monkeypatch, strict):
+    """Every trial is rejected: the fit must keep the starting values.
+
+    The par file is already at the minimum, so by default a rejected step that
+    leaves chi2 flat counts as converged. With those two allowances switched off
+    the same rejection must be reported as a failed step.
+    """
     monkeypatch.setenv("JUG_GLS_OBJ_ATOL", "-1e100")
+    if strict:
+        monkeypatch.setenv("JUG_GLS_REJECT_CHI2", "-1")
+        monkeypatch.setenv("JUG_GLS_REJECT_TOL", "-1")
     session = TimingSession(str(PAR), str(TIM), clock_dir=str(CLOCK))
     hp = session.params.get("_high_precision", {})
     initial = {
@@ -49,8 +59,8 @@ def test_rejected_gls_trials_retain_current_state(monkeypatch):
 
     result = session.fit_parameters(max_iter=5)
 
-    assert result["step_failed"] is True
-    assert result["converged"] is False
+    assert result["step_failed"] is strict
+    assert result["converged"] is (not strict)
     assert result["iterations"] == 1
     for param, value in initial.items():
         assert result["final_params_ld"][param] == value

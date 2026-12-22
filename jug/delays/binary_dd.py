@@ -286,7 +286,7 @@ def dd_binary_delay(
     shapiro_arg = jnp.maximum(shapiro_arg, 1e-30)
 
     delayS = jnp.where(
-        (m2_msun_use > 0.0) & (sini_use > 0.0),
+        (m2_msun_use != 0.0) & (sini_use > 0.0),
         -2.0 * T_SUN * m2_msun_use * jnp.log(shapiro_arg),
         0.0
     )
@@ -481,7 +481,7 @@ def dd_binary_delay_from_tt0(
     shapiro_arg = jnp.maximum(shapiro_arg, 1e-30)
 
     delayS = jnp.where(
-        (m2_msun_use > 0.0) & (sini_use > 0.0),
+        (m2_msun_use != 0.0) & (sini_use > 0.0),
         -2.0 * T_SUN * m2_msun_use * jnp.log(shapiro_arg),
         0.0
     )

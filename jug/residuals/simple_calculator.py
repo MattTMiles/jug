@@ -830,7 +830,7 @@ def _extract_binary_params(params, verbose, compatibility: str = "pint"):
     if has_binary:
         if binary_model in ('ELL1', 'ELL1H'):
             model_id = 1
-        elif binary_model in ('DD', 'DDH', 'DDGR'):
+        elif binary_model in ('DD', 'DDS', 'DDH', 'DDGR'):
             model_id = 2
         elif binary_model == 'T2':
             has_tasc = 'TASC' in params and float(params.get('TASC', 0.0)) != 0.0
@@ -848,6 +848,10 @@ def _extract_binary_params(params, verbose, compatibility: str = "pint"):
             model_id = 4
         elif binary_model == 'DDK':
             model_id = 5
+        else:
+            # Never drop the orbit silently: the residuals would be wrong by A1.
+            raise NotImplementedError(
+                f"BINARY model '{binary_model}' is not supported by JUG")
 
     if verbose: print(f"\n5. Detecting binary model: {binary_model} (ID: {model_id})")
 

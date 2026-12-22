@@ -417,7 +417,12 @@ def _write_binary(params, lines, hp, fit_params, uncertainties, written):
             else:
                 fit = 1 if key in fit_params else 0
                 unc = uncertainties.get(key)
-                lines.append(_fmt_line(key, _repr_num(val), fit, unc))
+                # T0/TASC/PB need more digits than float64 holds (1 ULP of an MJD
+                # is ~0.6 us). Use the stored string while it matches the value.
+                text = hp.get(key)
+                if text is None or float(text.upper().replace('D', 'E')) != float(val):
+                    text = _repr_num(val)
+                lines.append(_fmt_line(key, text, fit, unc))
             written.add(key)
 
     # FB0..FBN (dynamic)

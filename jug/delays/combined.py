@@ -29,6 +29,27 @@ from jug.delays.binary_t2 import t2_binary_delay
 _ELL1H_MAX_NHARM = 12
 
 
+def ell1h_h3_stig_shapiro(phi, h3, stig):
+    """ELL1H Shapiro delay from H3 and STIG, third harmonic and up.
+
+    Freire & Wex (2010) Eq. 28, ``-2*(h3/stig^3)*[log(1+stig^2-2*stig*sin(phi))
+    + 2*stig*sin(phi) - stig^2*cos(2*phi)]``. For small |stig| the bracket is a
+    difference of nearly equal terms divided by stig^3, so its Fourier series is
+    used there. Valid for either sign of ``stig``, which a weakly constrained
+    fit can reach.
+    """
+    small = jnp.abs(stig) < 0.05
+    safe = jnp.where(small, 0.5, stig)
+    sin_phi = jnp.sin(phi)
+    bracket = (jnp.log(1.0 + safe**2 - 2.0 * safe * sin_phi)
+               + 2.0 * safe * sin_phi - safe**2 * jnp.cos(2.0 * phi))
+    exact = -2.0 * h3 / safe**3 * bracket
+    series = 0.0
+    for k in range(11, 2, -1):
+        series = series * stig + jnp.cos(k * (phi - 0.5 * jnp.pi)) / k
+    return jnp.where(small, 4.0 * h3 * series, exact)
+
+
 @jax.jit
 def combined_delays(
     tdbld, freq_bary, obs_sun_pos, L_hat,
@@ -266,20 +287,17 @@ def combined_delays(
             # but was only ever validated on stig->0 pulsars where Eq.28 == Eq.29.)
             # PINT can match via its delayS3p_H3_STIGMA_exact (Eq.28); the batch
             # harness selects it. stig->0 (H3-only) path below is unaffected.
-            fs = 1.0 + stig**2 - 2.0 * stig * sin_Phi
-            lsc = jnp.log(fs) + 2.0 * stig * sin_Phi - stig**2 * cos_2Phi
-            r_ell1h = h3 / jnp.maximum(stig**3, 1e-30)
-            shapiro_ell1h = -2.0 * r_ell1h * lsc
+            shapiro_ell1h = ell1h_h3_stig_shapiro(Phi, h3, stig)
             
             # Standard log formula for M2/SINI (non-ELL1H)
             shapiro_standard = jnp.where(
-                (r_shap > 0.0) & (s_shap > 0.0),
+                (r_shap != 0.0) & (s_shap > 0.0),
                 -2.0 * r_shap * jnp.log(1.0 - s_shap * sin_Phi),
                 0.0
             )
             # Orthometric H3-only Shapiro delay (Freire & Wex 2010 Eq. 19)
             shapiro_h3only = jnp.where(
-                (r_shap == 0.0) & (s_shap == 0.0) & (h3 > 0.0) & (stig == 0.0) & (h4 == 0.0),
+                (r_shap == 0.0) & (s_shap == 0.0) & (h3 != 0.0) & (stig == 0.0) & (h4 == 0.0),
                 -(4.0 / 3.0) * h3 * sin_3Phi,
                 0.0
             )
@@ -320,7 +338,7 @@ def combined_delays(
             # STIG=1.154). Guarding stig<=1 silently dropped the entire ELL1H
             # Shapiro for those pulsars (~1.2 us at orbital frequency vs PINT).
             shapiro_binary = jnp.where(
-                stig > 0.0,
+                stig != 0.0,
                 shapiro_ell1h,
                 shapiro_standard + shapiro_h3only + shapiro_h3h4
             )

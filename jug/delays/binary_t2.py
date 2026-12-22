@@ -113,7 +113,7 @@ def t2_binary_delay(
     # === SHAPIRO DELAY ===
     r_shap = T_SUN * m2
     shapiro_delay = jnp.where(
-        (m2 > 0.0) & (sini > 0.0),
+        (m2 != 0.0) & (sini > 0.0),
         -2.0 * r_shap * jnp.log(1.0 - sini * sin_omega_nu),
         0.0
     )
@@ -169,7 +169,7 @@ def t2_binary_delay_sec(t_em_mjd_array, model):
     t0 = float(model.get('T0', model.get('TASC', 0.0)))
     gamma = float(model.get('GAMMA', 0.0))
     pbdot = float(model.get('PBDOT', 0.0))
-    xdot = float(model.get('XDOT', 0.0))
+    xdot = float(model.get('XDOT', model.get('A1DOT', 0.0)))
     edot = float(model.get('EDOT', 0.0))
     omdot = float(model.get('OMDOT', 0.0))
     m2 = float(model.get('M2', 0.0))

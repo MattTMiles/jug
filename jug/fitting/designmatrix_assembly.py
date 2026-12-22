@@ -81,6 +81,28 @@ def compute_fd_derivatives_for_mode(
     return {k: col * scale for k, col in base.items()}
 
 
+
+def _add_kopeikin_astrometry_terms(derivs, params, setup, tdb_mjd, astrometry_params):
+    """Add the orbital part of the PX and proper-motion columns for DDK pulsars.
+
+    In DDK, PX and proper motion also change the effective A1, OM and SINI, so
+    their full derivative is the ordinary astrometric column plus this term.
+    """
+    model = str(params.get("BINARY", "")).upper().strip()
+    if model not in ("DDK", "T2") or not ("KIN" in params or "KOM" in params):
+        return
+    from jug.fitting.derivatives_dd import _KOPEIKIN_ASTROMETRY, compute_binary_derivatives_ddk
+
+    names = [p for p in astrometry_params if p.upper() in _KOPEIKIN_ASTROMETRY]
+    if not names or setup.prebinary_delay_sec is None:
+        return
+    extra = compute_binary_derivatives_ddk(
+        params, tdb_mjd - setup.prebinary_delay_sec / SECS_PER_DAY, names,
+        obs_pos_ls=setup.ssb_obs_pos_ls)
+    for name in names:
+        derivs[name] = np.asarray(derivs[name]) + np.asarray(extra[name])
+
+
 def assemble_analytic_derivative_blocks(
     setup: "GeneralFitSetup",
     fit_params: List[str],
@@ -160,6 +182,7 @@ def assemble_analytic_derivative_blocks(
                 astrometry_params,
             )
         )
+        _add_kopeikin_astrometry_terms(derivs, params, setup, tdb_mjd, astrometry_params)
 
     if fd_params:
         derivs.update(

@@ -240,6 +240,15 @@ def _compute_fd_derivatives_for_mode(
     )
 
 
+# When a full Gauss-Newton step makes the fit worse, re-solve the same linear
+# problem from the trial point and add the result, up to this many times, before
+# falling back to shorter steps. This follows curved valleys that no straight
+# step can: in a near-circular DD orbit whose T0 is hundreds of orbits from the
+# data, PB and OMDOT are almost degenerate and the (dPB/PB)^2 term alone is
+# microseconds, so every shorter step is rejected too (J1811-2405).
+_MAX_CURVATURE_CORRECTIONS = 4
+
+
 def _format_longdouble(value: np.longdouble) -> str:
     """Format a longdouble scalar without routing through float64."""
     return np.format_float_scientific(
@@ -1161,7 +1170,8 @@ def _drop_degenerate_jumps(
             M_aug[:, j + 1] = mask.astype(np.float64) * sqrt_w
 
     # QR with column pivoting to detect rank deficiency
-    _Q, R, piv = _scipy_linalg.qr(M_aug, pivoting=True)
+    # mode="r": Q is never used, and the default full Q is N_toa x N_toa.
+    R, piv = _scipy_linalg.qr(M_aug, pivoting=True, mode="r")
 
     diag_R = np.abs(np.diag(R))
     max_diag = diag_R[0] if len(diag_R) > 0 else 1.0
@@ -2644,7 +2654,9 @@ def _run_general_fit_iterations(
             if verbose:
                 print(f"         (step rejected: NaN/Inf in parameters)")
             param_values_curr = list(best_param_values)
-            converged = True
+            # A NaN step is a failed solve, never convergence.
+            gls_step_failed = True
+            converged = False
             break
 
         if n_augmented_iter > 0:
@@ -2710,6 +2722,35 @@ def _run_general_fit_iterations(
                 trial_gls_obj = _gls_marginalized_chi2(
                     np.asarray(nl_r_gls, dtype=float), _Ni_pre, F_n, _L_sigma,
                     _gls_Cinv_one, _gls_one_Cinv_one)
+                if _damp == 0 and trial_gls_obj > base_gls_obj + max(gls_obj_atol, 0.1):
+                    # Second-order correction, see _MAX_CURVATURE_CORRECTIONS.
+                    _d, _d_all = np.array(delta_params, float), np.array(delta_params_all, float)
+                    _r_try = nl_r_gls
+                    for _ in range(_MAX_CURVATURE_CORRECTIONS):
+                        _c = _solve_gls_augmented_svd(
+                            M_t, F_n, np.asarray(_r_try, dtype=float), sigma_solve,
+                            _gls_phiinv_raw, has_offset, n_timing_params,
+                            precomputed=_woodbury_precomputed,
+                            compute_noise_cov=False, M_full=M_solve, defer_cov=True)
+                        _d, _d_all = _d + np.asarray(_c[0]), _d_all + np.asarray(_c[2])
+                        _try = [param_values_curr[i] + _d[i] for i in range(len(fit_params))]
+                        if not np.all(np.isfinite(_d)):
+                            break
+                        for i, p in enumerate(fit_params):
+                            _update_param(params, p, _try[i])
+                        _r_try, _chi2_try, _rms_try, _ = _compute_full_model_residuals(params, setup)
+                        _obj_try = _gls_marginalized_chi2(
+                            np.asarray(_r_try, dtype=float), _Ni_pre, F_n, _L_sigma,
+                            _gls_Cinv_one, _gls_one_Cinv_one)
+                        if _obj_try <= base_gls_obj:
+                            delta_params, delta_params_all = _d, _d_all
+                            _iter_noise_coeffs = _c[4]
+                            trial_param_values, nl_r_gls = _try, _r_try
+                            trial_nl_chi2, trial_nl_rms = _chi2_try, _rms_try
+                            trial_gls_obj = _obj_try
+                            break
+                if _damp == 0:
+                    _full_step_change = abs(trial_gls_obj - base_gls_obj)
                 if trial_gls_obj <= base_gls_obj + gls_obj_atol:
                     step_accepted = True
                     break
@@ -2722,10 +2763,28 @@ def _run_general_fit_iterations(
                 # best-state retention without rebuilding a full GLS state.
                 for i, p in enumerate(fit_params):
                     _update_param(params, p, param_values_curr[i])
-                gls_step_failed = True
-                converged = False
+                # A rejected step is a failure only if it was significant. With
+                # strong red noise (B1937+21) the objective is a small difference
+                # of large numbers and rounds at the 1e-2 level, so a finished
+                # fit can see every trial "worsen". It is converged if the full
+                # step left the objective flat, or moved no parameter by more
+                # than 1e-2 sigma.
+                converged = _full_step_change <= float(
+                    os.environ.get("JUG_GLS_REJECT_CHI2", "0.1"))
+                if not converged and _last_gls_factors is not None:
+                    _sig_rej = _gls_param_sigmas(_last_gls_factors)
+                    _dp_rej = np.abs(np.asarray(delta_params, dtype=float))
+                    _ratio_rej = np.where(
+                        _sig_rej > 0, _dp_rej / np.where(_sig_rej > 0, _sig_rej, 1.0), 0.0)
+                    converged = bool(np.max(_ratio_rej) <= float(
+                        os.environ.get("JUG_GLS_REJECT_TOL", "1e-2")))
+                gls_step_failed = not converged
+                if _saved_M is None:
+                    _saved_M = M.copy()
+                    _saved_M_labels = (['OFFSET'] if has_offset else []) + list(fit_params)
+                    _saved_M_n_timing = n_timing_cols
                 _saved_lambda = 0.0
-                if verbose:
+                if verbose and gls_step_failed:
                     print("         (GLS step failed: all damped trials worsened "
                           "the objective; retaining current state)")
                 break
@@ -2794,7 +2853,29 @@ def _run_general_fit_iterations(
                 ]
                 for i, p in enumerate(fit_params):
                     _update_param(params, p, trial_param_values[i])
-                _, trial_nl_chi2, trial_nl_rms, _ = _compute_full_model_residuals(params, setup)
+                _r_try, trial_nl_chi2, trial_nl_rms, _ = _compute_full_model_residuals(params, setup)
+                if damping_iter == 0 and trial_nl_rms >= best_nonlinear_rms * (1.0 + 1e-6):
+                    # Second-order correction, see _MAX_CURVATURE_CORRECTIONS.
+                    _d, _d_all = np.array(delta_params, float), np.array(_wls_delta_all, float)
+                    for _ in range(_MAX_CURVATURE_CORRECTIONS):
+                        _r_try = np.asarray(_r_try, dtype=float)
+                        if ecorr_w is not None:
+                            _r_try = ecorr_w.whiten_residuals(_r_try)
+                        _c_all = np.array(wls_solve_svd(
+                            residuals=_r_try, sigma=sigma_solve, M=M_solve,
+                            threshold=1e-14, negate_dpars=False)[0])
+                        _d, _d_all = _d + _c_all[t0:], _d_all + _c_all
+                        if not np.all(np.isfinite(_d)):
+                            break
+                        _try = [param_values_curr[i] + _d[i] for i in range(len(fit_params))]
+                        for i, p in enumerate(fit_params):
+                            _update_param(params, p, _try[i])
+                        _r_try, _chi2_try, _rms_try, _ = _compute_full_model_residuals(params, setup)
+                        if _rms_try < best_nonlinear_rms:
+                            delta_params, _wls_delta_all = _d, _d_all
+                            trial_param_values = _try
+                            trial_nl_chi2, trial_nl_rms = _chi2_try, _rms_try
+                            break
 
                 if trial_nl_rms < best_nonlinear_rms * (1.0 + 1e-6):
                     step_accepted = True
@@ -2817,12 +2898,33 @@ def _run_general_fit_iterations(
         if not step_accepted:
             # Restore best params
             param_values_curr = list(best_param_values)
+            if _saved_M is None:
+                # First step rejected: callers still need the design matrix.
+                _saved_residuals_sec = residuals.copy()
+                _saved_M = M.copy()
+                _saved_M_labels = (['OFFSET'] if has_offset else []) + list(fit_params)
+                _saved_M_n_timing = n_timing_cols
+                _saved_delta_all = np.zeros(M.shape[1])
+                _saved_lambda = 0.0
             for i, p in enumerate(fit_params):
                 _update_param(params, p, param_values_curr[i])
             if iteration >= min_iterations:
+                # Repeated rejection means either "already at the minimum" or
+                # "the derivatives do not describe the model". The chi2 gain
+                # that the linear step promised tells them apart.
+                _promised = float(np.sum((M_solve @ _wls_delta_all / sigma_solve) ** 2))
+                converged = _promised <= float(
+                    os.environ.get("JUG_WLS_REJECT_CHI2", "0.1"))
+                gls_step_failed = not converged
+                if not converged:
+                    warnings.warn(
+                        "Fit stopped without converging: every step was rejected "
+                        f"although the linear model promised a chi2 gain of {_promised:.3g}. "
+                        "Check the starting values and the model derivatives.",
+                        RuntimeWarning)
                 if verbose:
-                    print(f"         (step rejected: nonlinear RMS {trial_nl_rms:.3f} > best {best_nonlinear_rms:.3f}, converged)")
-                converged = True
+                    print(f"         (step rejected: nonlinear RMS {trial_nl_rms:.3f} > best {best_nonlinear_rms:.3f}, "
+                          f"{'converged' if converged else 'NOT converged'})")
                 break
             else:
                 if verbose:
@@ -2939,8 +3041,19 @@ def _run_general_fit_iterations(
         rms_converged = False
         if len(rms_history) >= 2:
             rms_change = abs(rms_history[-1] - rms_history[-2])
-            rms_converged = rms_change < 1e-8  # Less than 0.01 ns change
+            # Stop when chi2 changes by < 1e-3. The older absolute test (1e-8 us)
+            # can sit below round-off, so a finished fit was never flagged.
+            rms_converged = rms_change < 1e-8 or (
+                current_rms_us > 0
+                and 2.0 * rms_change / current_rms_us * current_chi2 < 1e-3)
         
+        if n_augmented_iter == 0 and _wls_delta_all is not None:
+            # chi2 of a bright pulsar with small error bars can jitter by more than
+            # the test above while no parameter moves. The gain the last step
+            # promised is its squared length in sigma: done below 0.1 sigma.
+            _step_chi2 = float(np.sum((M_solve @ np.asarray(_wls_delta_all) / sigma_solve) ** 2))
+            rms_converged = rms_converged or _step_chi2 < 1e-2
+
         converged = iteration >= min_iterations and (param_converged or rms_converged)
 
         # Two-phase: when WLS converges and noise basis exists, switch to GLS
@@ -2984,6 +3097,10 @@ def _run_general_fit_iterations(
             # (helps overfit-prone pulsars, can under-fit others e.g. J1017);
             # the principled use is CV-selected per pulsar.
             _chi2_stop = float(os.environ.get('JUG_GLS_CHI2_STOP', '0'))
+            if iteration >= 10 and not converged:
+                # The step test above can sit below round-off for near-degenerate
+                # parameters; by now a gain under 1e-3 means the fit is finished.
+                _chi2_stop = max(_chi2_stop, 1e-3)
             if _chi2_stop > 0.0 and not converged:
                 try:
                     if (base_gls_obj - trial_gls_obj) < _chi2_stop:

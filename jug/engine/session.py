@@ -688,6 +688,8 @@ class TimingSession:
         base_params = self.free_params or []
         if fit_params is not None:
             # Merge extras, avoiding duplicates, preserving order
+            from jug.io.par_reader import _canonical_key
+            fit_params = [_canonical_key(p) for p in fit_params]
             extra = [p for p in fit_params if p not in base_params]
             fit_params = base_params + extra
         else:
@@ -1016,8 +1018,9 @@ class TimingSession:
         # If a single list/tuple was passed, unpack it
         if len(param_names) == 1 and isinstance(param_names[0], (list, tuple)):
             param_names = param_names[0]
+        from jug.io.par_reader import _canonical_key
         for name in param_names:
-            flags[name] = True
+            flags[_canonical_key(name)] = True
 
     def set_frozen(self, *param_names):
         """Turn off the fit flag for one or more parameters.
@@ -1030,8 +1033,9 @@ class TimingSession:
         # If a single list/tuple was passed, unpack it
         if len(param_names) == 1 and isinstance(param_names[0], (list, tuple)):
             param_names = param_names[0]
+        from jug.io.par_reader import _canonical_key
         for name in param_names:
-            flags.pop(name, None)
+            flags.pop(_canonical_key(name), None)
 
     def print_model(self, include_dmx: bool = False):
         """Print the timing model: all parameters, values, and fit status.

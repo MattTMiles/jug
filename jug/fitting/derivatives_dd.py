@@ -392,6 +392,14 @@ class KopeikinStructure:
     sini_explicit: float
 
 
+# Astrometric parameters that also enter the DDK orbit (Kopeikin 1995, 1996).
+_KOPEIKIN_ASTROMETRY = {
+    'PX': 'px',
+    'PMRA': 'pm_lon', 'PMELONG': 'pm_lon', 'PMLAMBDA': 'pm_lon',
+    'PMDEC': 'pm_lat', 'PMELAT': 'pm_lat', 'PMBETA': 'pm_lat',
+}
+
+
 def resolve_kopeikin_flags(params: Dict) -> KopeikinStructure:
     """Resolve concrete DDK structure once from reference params."""
     import math
@@ -746,7 +754,7 @@ def _compute_dd_binary_delay_jit(
 
     # Shapiro delay
     shapiro = jnp.where(
-        (sini > 0) & (m2 > 0),
+        sini > 0,
         compute_dd_shapiro_delay(E, theta, om_rad, ecc_current, sini, m2),
         0.0
     )
@@ -1789,6 +1797,37 @@ def compute_binary_derivatives_ddk(
         elif param_upper == 'XDOT' or param_upper == 'A1DOT':
             d_a1 = _d_delay_d_A1(toas_bary_mjd, pb, t0, ecc_eff, om_rad_eff, pbdot)
             derivatives[param] = d_a1 * dt_sec_from_t0
+
+        elif param_upper in _KOPEIKIN_ASTROMETRY:
+            # Orbital part only: PX (K95) and proper motion (K96) change the
+            # effective A1, OM and SINI. The caller adds this to the ordinary
+            # astrometric column.
+            kind = _KOPEIKIN_ASTROMETRY[param_upper]
+            zero = jnp.zeros(n_toas)
+            d_kin = d_a1 = d_om = zero
+            if kind == 'px':
+                if has_parallax:
+                    d_a1 = delta_a1_px / px_safe
+                    d_om = delta_omega_px_rad / px_safe
+            elif use_k96:
+                unit = MAS_PER_YR_TO_RAD_PER_SEC * tt0_sec
+                if kind == 'pm_lon':
+                    d_kin, d_x = -sin_kom * unit, cos_kom * unit
+                else:
+                    d_kin, d_x = cos_kom * unit, sin_kom * unit
+                cos_kin_eff = jnp.cos(kin_eff_rad)
+                cot = cos_kin_eff / sin_kin_eff_safe
+                d_a1 = (a1 / tan_kin_eff_safe - a1 * delta_kin_pm / sin_kin_eff_safe**2) * d_kin
+                d_om = d_x / sin_kin_eff_safe - delta_omega_pm_rad * cot * d_kin
+                d_a1 = d_a1 - delta_a1_px / (sin_kin_eff_safe * cos_kin_eff) * d_kin
+                d_om = d_om - delta_omega_px_rad * cot * d_kin
+            col = (_d_delay_d_A1(toas_bary_mjd, pb, t0, ecc_eff, om_rad_eff, pbdot) * d_a1
+                   + _d_delay_d_OM(toas_bary_mjd, a1_eff, pb, t0, ecc_eff, om_rad_eff,
+                                   pbdot, sini_eff, m2) * d_om)
+            if sini_explicit == 0.0:
+                col = col + _d_delay_d_SINI(toas_bary_mjd, pb, t0, ecc_eff, om_rad_eff,
+                                            pbdot, sini_eff, m2) * jnp.cos(kin_eff_rad) * d_kin
+            derivatives[param] = col
 
         elif param_upper == 'EDOT':
             d_ecc = _d_delay_d_ECC(toas_bary_mjd, a1_eff, pb, t0, ecc_eff, om_rad_eff, pbdot, gamma, sini_eff, m2)

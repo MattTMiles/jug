@@ -8,7 +8,7 @@ from typing import Any, Optional
 import jax.numpy as jnp
 import numpy as np
 
-from jug.utils.constants import SECS_PER_DAY
+from jug.utils.constants import SECS_PER_DAY, T_SUN
 
 from jug.delays.binary_bt import bt_binary_delay_from_tt0
 from jug.fitting.binary_t2_dispatch import _is_ell1_parameterization
@@ -79,7 +79,7 @@ _ELL1_ARG_KEYS = {
     "eps1": ("EPS1",),
     "eps2": ("EPS2",),
     "pbdot": ("PBDOT",),
-    "a1dot": ("A1DOT", "XDOT"),
+    "a1dot": ("XDOT", "A1DOT"),  # canonical first; A1DOT is a par-file alias
     "sini": ("SINI",),
     "m2": ("M2",),
     "gamma": ("GAMMA",),
@@ -135,6 +135,44 @@ def _bt_tt0_arrays(toas_prebinary, params, live_keys, t0, pb):
     return tt0_sec, tt0_red
 
 
+def _orthometric_to_sini_m2(h3, h4, stig):
+    """(SINI, M2 in solar masses) from H3 with STIG, or with H4 when STIG is 0.
+
+    Freire & Wex (2010): ``sin i = 2*stig/(1+stig^2)``, ``M2 = H3/(stig^3*T_sun)``
+    and ``stig = H4/H3``. Same expressions as ``jug.delays.binary_dd``.
+    """
+    use_h4 = stig == 0.0
+    stig_from_h4 = h4 / jnp.where(h3 == 0.0, 1.0, h3)
+    s = jnp.where(use_h4, stig_from_h4, stig)
+    safe = jnp.where(s == 0.0, 1.0, s)
+    sini = 2.0 * s / (1.0 + s**2)
+    m2 = jnp.where(s == 0.0, 0.0, h3 / (safe**3 * T_SUN))
+    return sini, m2
+
+
+def _ddgr_pk(mtot, m2, pb_days, a1, ecc, xomdot, xpbdot):
+    """(SINI, GAMMA [s], PBDOT, OMDOT [deg/yr]) that GR gives for these masses.
+
+    Traceable form of ``jug.delays.ddgr.compute_ddgr_pk_params``. DR and DTH are
+    left out, as in the rest of the fitter (they are sub-ns).
+    """
+    m1 = mtot - m2
+    n = 2.0 * jnp.pi / (pb_days * SECS_PER_DAY)
+    arr0 = (T_SUN * mtot / n**2) ** (1.0 / 3.0)
+    arr = arr0
+    for _ in range(12):  # contraction with ratio ~GM/(a c^2); converges in 2-3
+        arr = arr0 * (1.0 + (m1 * m2 / mtot**2 - 9.0) * T_SUN * mtot / (2.0 * arr)) ** (2.0 / 3.0)
+    e2 = ecc**2
+    fe = (1.0 + 73.0 / 24.0 * e2 + 37.0 / 96.0 * e2**2) * (1.0 - e2) ** -3.5
+    sini = a1 * mtot / (arr * m2)
+    gamma = ecc * T_SUN * m2 * (m1 + 2.0 * m2) / (mtot * n * arr0)
+    pbdot = (-(192.0 * jnp.pi / 5.0) * (T_SUN * n) ** (5.0 / 3.0)
+             * m1 * m2 * mtot ** (-1.0 / 3.0) * fe) + xpbdot
+    omdot = 3.0 * n ** (5.0 / 3.0) / (1.0 - e2) * (T_SUN * mtot) ** (2.0 / 3.0)
+    omdot = jnp.rad2deg(omdot) * 365.25 * SECS_PER_DAY + xomdot
+    return sini, gamma, pbdot, omdot
+
+
 @dataclass(frozen=True)
 class BinaryDelayPlan:
     family: str
@@ -146,6 +184,8 @@ class BinaryDelayPlan:
     pb_ld: Any = None
     fb0_ld: Any = None
     nharm: float = 4.0
+    ortho_ref: Optional[dict] = None  # reference H3/H4/STIG when they set M2/SINI
+    ddgr_ref: Optional[dict] = None  # reference MTOT/XOMDOT/XPBDOT for DDGR
 
     def _arg(self, arg, params, arg_keys):
         if arg not in self.structural_args:
@@ -234,6 +274,19 @@ class BinaryDelayPlan:
 
         args = [self._arg(a, params, _DD_ARG_KEYS) for a in _DD_ARG_ORDER]
         (a1, pb, t0, ecc, om_deg, omdot, pbdot, gamma, sini, m2, xdot, edot) = args
+        if self.ortho_ref is not None:
+            h3, h4, stig = (
+                _as_f64(_first_live_value(params, self.live_keys, keys, self.ortho_ref[name]))
+                for name, keys in (("h3", ("H3",)), ("h4", ("H4",)), ("stig", ("STIG", "STIGMA")))
+            )
+            sini, m2 = _orthometric_to_sini_m2(h3, h4, stig)
+        if self.ddgr_ref is not None:
+            mtot, xomdot, xpbdot = (
+                _as_f64(_first_live_value(params, self.live_keys, (key,), self.ddgr_ref[key]))
+                for key in ("MTOT", "XOMDOT", "XPBDOT")
+            )
+            sini, gamma, pbdot, omdot = _ddgr_pk(
+                mtot, _as_f64(m2), _as_f64(pb), _as_f64(a1), _as_f64(ecc), xomdot, xpbdot)
         # T0 is in HIGH_PRECISION_PARAMS, so the fitter hands it over as
         # np.longdouble and JAX cannot promote float128. Cast once, up here:
         # the DDK/Kopeikin branch below needs the float64 value too. b109577
@@ -342,11 +395,27 @@ def resolve_binary_structure(ref_params, fit_params, *, obs_pos_ls=None):
         )
         return BinaryDelayPlan(family, ref_scalars, live, structural, (), None)
 
+    ortho_ref = None
     if live & _ORTHOMETRIC_KEYS:
-        raise NotImplementedError(
-            "Fitting orthometric Shapiro parameters (H3/H4/STIG) is not supported "
-            "for DD-family binaries via autodiff. Use ELL1H or fit M2/SINI."
-        )
+        # The delay kernel reads H3/H4/STIG for DD and DDH only.
+        if model not in ("DD", "DDH"):
+            raise NotImplementedError(
+                f"Fitting H3/H4/STIG is not supported for BINARY {model}. "
+                "Use DDH or ELL1H, or fit M2/SINI."
+            )
+        ortho_ref = {
+            "h3": float(ref_params.get("H3", 0.0)),
+            "h4": float(ref_params.get("H4", 0.0)),
+            "stig": float(ref_params.get("STIG", ref_params.get("STIGMA", 0.0))),
+        }
+        if ortho_ref["stig"] == 0.0 and ortho_ref["h4"] == 0.0:
+            raise ValueError(
+                "DD/DDH needs a nonzero STIG (or H4) to fit the Shapiro delay: "
+                "H3 alone does not define it. Give a starting STIG, e.g. 0.5."
+            )
+    ddgr_ref = None
+    if model == "DDGR" and float(ref_params.get("MTOT", 0.0)) > 0.0 and float(ref_params.get("M2", 0.0)) > 0.0:
+        ddgr_ref = {k: float(ref_params.get(k, 0.0)) for k in ("MTOT", "XOMDOT", "XPBDOT")}
     p = _extract_dd_params(ref_params)
     ref_scalars = {k: float(p[k]) for k in _DD_ARG_ORDER}
     structural = (
@@ -355,4 +424,5 @@ def resolve_binary_structure(ref_params, fit_params, *, obs_pos_ls=None):
         else frozenset()
     )
     kop = resolve_kopeikin_flags(ref_params) if family == "DDK" else None
-    return BinaryDelayPlan(family, ref_scalars, live, structural, (), kop)
+    return BinaryDelayPlan(family, ref_scalars, live, structural, (), kop,
+                           ortho_ref=ortho_ref, ddgr_ref=ddgr_ref)

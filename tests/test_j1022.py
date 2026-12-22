@@ -1,7 +1,7 @@
 """Fit H3/STIG on a perturbed J1022+1001 par file (orthometric Shapiro).
 
-JUG's optimized fitter does not yet implement orthometric Shapiro (H3/STIG)
-derivatives, so this test is an expected failure documenting that gap.
+Starting from H3 x1.5 and STIG x0.8, the fit must return to the same minimum as
+a fit started from the original par file.
 """
 
 import pytest
@@ -15,11 +15,6 @@ from jug.fitting.optimized_fitter import fit_parameters_optimized
 from jug.io.par_reader import parse_par_file
 
 
-@pytest.mark.xfail(
-    raises=NotImplementedError,
-    reason="Orthometric Shapiro (H3/STIG) fitting not implemented",
-    strict=False,
-)
 def test_j1022_fit_h3_stig(tmp_path):
     par_path, tim_path = get_j1022_paths()
     if not skip_if_missing(par_path, tim_path, "j1022"):
@@ -42,11 +37,12 @@ def test_j1022_fit_h3_stig(tmp_path):
             else:
                 f.write(line)
 
-    fit_result = fit_parameters_optimized(
-        str(perturbed_par),
-        str(tim_path),
-        fit_params=["H3", "STIG"],
-        max_iter=2,
-        verbose=False,
-    )
-    assert fit_result is not None
+    fits = [
+        fit_parameters_optimized(
+            str(par), str(tim_path), fit_params=["H3", "STIG"], max_iter=20, verbose=False
+        )
+        for par in (par_path, perturbed_par)
+    ]
+    for name in ("H3", "STIG"):
+        sigma = fits[0]["uncertainties"][name]
+        assert abs(fits[0]["final_params"][name] - fits[1]["final_params"][name]) < 0.05 * sigma

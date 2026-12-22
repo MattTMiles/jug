@@ -81,6 +81,22 @@ def _parse_float(value_str: str) -> float:
         return float(converted)
 
 
+def _canonical_key(key: str) -> str:
+    """Map a registered alias (``E``, ``A1DOT``, ``STIGMA``, ...) to its canonical name.
+
+    The delay and derivative code reads canonical names only, so an alias left
+    in place would be accepted without a warning and then ignored. Ecliptic
+    names (``LAMBDA``/``BETA``) keep their par-file spelling because
+    ``jug.io.astrometry_state`` handles both.
+    """
+    from jug.model.parameter_spec import canonicalize_param_name
+    canonical = canonicalize_param_name(key)
+    return key if canonical in _ECLIPTIC_KEYS else canonical
+
+
+_ECLIPTIC_KEYS = frozenset({"ELONG", "ELAT", "PMELONG", "PMELAT"})
+
+
 def parse_par_file(path: Path | str) -> Dict[str, Any]:
     """Parse a pulsar timing .par file with high precision for timing-critical parameters.
 
@@ -133,7 +149,7 @@ def parse_par_file(path: Path | str) -> Dict[str, Any]:
 
             parts = line.split()
             if len(parts) >= 2:
-                key = parts[0].upper()
+                key = _canonical_key(parts[0].upper())
 
                 # Noise parameters have multi-token format -- store raw line
                 if key in _NOISE_KEYWORDS:

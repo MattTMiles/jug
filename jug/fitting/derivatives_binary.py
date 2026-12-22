@@ -63,6 +63,7 @@ from jug.io.par_reader import get_longdouble
 from jug.utils.constants import SECS_PER_DAY, T_SUN
 from jug.utils.orbit_reduction import reduce_binary_time_sec
 from jug.delays.combined import _ELL1H_MAX_NHARM
+from jug.delays.combined import ell1h_h3_stig_shapiro
 
 
 def _resolve_pb_days(params: Dict) -> np.longdouble:
@@ -974,7 +975,8 @@ def _extract_ell1_params(params: Dict) -> Dict:
     eps1 = float(params.get("EPS1", 0.0))
     eps2 = float(params.get("EPS2", 0.0))
     pbdot = float(params.get("PBDOT", 0.0))
-    a1dot = float(params.get("A1DOT", params.get("XDOT", 0.0)))
+    # Canonical XDOT first: the fitter updates XDOT, so a par-file A1DOT alias is stale.
+    a1dot = float(params.get("XDOT", params.get("A1DOT", 0.0)))
     sini = float(params.get("SINI", 0.0))
     m2 = float(params.get("M2", 0.0))
     gamma = float(params.get("GAMMA", 0.0))
@@ -1027,6 +1029,84 @@ def _extract_ell1_params(params: Dict) -> Dict:
         fb0_ld=fb0_ld,
         nharm=nharm,
     )
+
+
+def _ell1_shapiro_delay(phi, sini, m2, h3, h4, stig, nharm):
+    """Shapiro delay of the ELL1 family (M2/SINI, H3, H3+H4 or H3+STIG).
+
+    Single source for both the delay kernel and the H3/H4/STIG derivatives, so
+    the design matrix cannot use a different formula from the delay.
+    """
+    sin_phi = jnp.sin(phi)
+
+    # ELL1H Shapiro delay, H3 + STIGMA -> 3rd-harmonic-and-up EXACT form
+    # (Freire & Wex 2010 Eq. 28), matching Tempo2 ELL1Hmodel.C mode 1:
+    #   lsc = log(1+stig²-2*stig*sin(Φ)) + 2*stig*sin(Φ) - stig²*cos(2Φ)
+    #   ds  = -2*(H3/stig³) * lsc
+    # The k=1,2 harmonics are degenerate with the ELL1 Roemer a1/EPS terms and are
+    # absorbed by the (Tempo2-fit) Keplerian params; the FULL log (Eq.29) would
+    # double-count them at fixed params. Must stay in sync with
+    # combined.py:branch_ell1 shapiro_ell1h (see that comment for the J1902-5105
+    # verification).
+    shapiro_ell1h = ell1h_h3_stig_shapiro(phi, h3, stig)
+
+    # Standard log formula for M2/SINI (non-ELL1H)
+    TM2 = T_SUN * m2
+    shapiro_standard = jnp.where(
+        sini > 0,
+        -2 * TM2 * jnp.log(jnp.maximum(1 - sini * sin_phi, 1e-10)),
+        0.0
+    )
+
+    # H3/H4 harmonic Shapiro delay (Tempo2 ELL1Hmodel.C calcDH; see
+    # combined.py:branch_ell1 for the full derivation). nharm-dependent sd5 term
+    # (harmonics 5..nharm), masked divergence-safe; sd5=0 for nharm<=4.
+    s_h4 = h4 / jnp.where(h3 != 0.0, h3, 1.0)
+    fs_h3h4 = 0.0
+    for _k in range(5, _ELL1H_MAX_NHARM + 1):
+        base = jnp.where(_k <= nharm, s_h4, 0.0)
+        term = base ** (_k - 4)
+        if _k % 2 == 1:
+            coeff = ((-1.0) ** ((_k - 1) // 2)) / _k
+            fs_h3h4 = fs_h3h4 + coeff * term * jnp.sin(_k * phi)
+        else:
+            coeff = ((-1.0) ** (_k // 2)) / _k
+            fs_h3h4 = fs_h3h4 + coeff * term * jnp.cos(_k * phi)
+    shapiro_harmonic = jnp.where(
+        (sini == 0.0) & (m2 == 0.0) & (h3 != 0.0) & (stig == 0.0),
+        -(4.0 / 3.0) * h3 * jnp.sin(3.0 * phi) + h4 * jnp.cos(4.0 * phi)
+        + 4.0 * h4 * fs_h3h4,
+        0.0
+    )
+
+    # Select: ELL1H lsc if stig > 0 (H3+STIGMA), else standard/harmonic.
+    # No stig<=1 bound: matches PINT delayS_H3_STIGMA_exact for any STIGMA
+    # (see combined.py:branch_ell1 for the J1902-5105 STIG=1.154 case).
+    shapiro_delay = jnp.where(
+        stig != 0.0,
+        shapiro_ell1h,
+        shapiro_standard + shapiro_harmonic
+    )
+    return shapiro_delay
+
+
+def d_ell1h_shapiro(phi, name, h3, h4, stig, nharm):
+    """Derivative of the ELL1H Shapiro delay with respect to H3, H4 or STIG."""
+    if name in ("STIG", "STIGMA"):
+        name = "STIG"
+    if stig == 0.0 and name == "STIG":
+        return h3 * jnp.cos(4.0 * phi)       # H4 = H3*STIG to first order
+    if stig == 0.0 and h3 == 0.0 and name == "H3":
+        return -(4.0 / 3.0) * jnp.sin(3.0 * phi)
+    if stig == 0.0 and h4 == 0.0 and name == "H4":
+        return jnp.cos(4.0 * phi)
+    base = {"H3": float(h3), "H4": float(h4), "STIG": float(stig)}
+
+    def delay(x):
+        v = {**base, name: x}
+        return _ell1_shapiro_delay(phi, 0.0, 0.0, v["H3"], v["H4"], v["STIG"], nharm)
+
+    return jax.jvp(delay, (base[name],), (1.0,))[1]
 
 
 @jax.jit
@@ -1099,58 +1179,7 @@ def _compute_ell1_binary_delay_jit(
 
     sin_phi = jnp.sin(phi)
 
-    # ELL1H Shapiro delay, H3 + STIGMA -> 3rd-harmonic-and-up EXACT form
-    # (Freire & Wex 2010 Eq. 28), matching Tempo2 ELL1Hmodel.C mode 1:
-    #   lsc = log(1+stig²-2*stig*sin(Φ)) + 2*stig*sin(Φ) - stig²*cos(2Φ)
-    #   ds  = -2*(H3/stig³) * lsc
-    # The k=1,2 harmonics are degenerate with the ELL1 Roemer a1/EPS terms and are
-    # absorbed by the (Tempo2-fit) Keplerian params; the FULL log (Eq.29) would
-    # double-count them at fixed params. Must stay in sync with
-    # combined.py:branch_ell1 shapiro_ell1h (see that comment for the J1902-5105
-    # verification).
-    cos_2phi = jnp.cos(2.0 * phi)
-    fs = 1.0 + stig**2 - 2.0 * stig * sin_phi
-    lsc = jnp.log(fs) + 2.0 * stig * sin_phi - stig**2 * cos_2phi
-    r_ell1h = h3 / jnp.maximum(stig**3, 1e-30)
-    shapiro_ell1h = -2.0 * r_ell1h * lsc
-
-    # Standard log formula for M2/SINI (non-ELL1H)
-    TM2 = T_SUN * m2
-    shapiro_standard = jnp.where(
-        (sini > 0) & (m2 > 0),
-        -2 * TM2 * jnp.log(jnp.maximum(1 - sini * sin_phi, 1e-10)),
-        0.0
-    )
-
-    # H3/H4 harmonic Shapiro delay (Tempo2 ELL1Hmodel.C calcDH; see
-    # combined.py:branch_ell1 for the full derivation). nharm-dependent sd5 term
-    # (harmonics 5..nharm), masked divergence-safe; sd5=0 for nharm<=4.
-    s_h4 = h4 / jnp.where(h3 != 0.0, h3, 1.0)
-    fs_h3h4 = 0.0
-    for _k in range(5, _ELL1H_MAX_NHARM + 1):
-        base = jnp.where(_k <= nharm, s_h4, 0.0)
-        term = base ** (_k - 4)
-        if _k % 2 == 1:
-            coeff = ((-1.0) ** ((_k - 1) // 2)) / _k
-            fs_h3h4 = fs_h3h4 + coeff * term * jnp.sin(_k * phi)
-        else:
-            coeff = ((-1.0) ** (_k // 2)) / _k
-            fs_h3h4 = fs_h3h4 + coeff * term * jnp.cos(_k * phi)
-    shapiro_harmonic = jnp.where(
-        (sini == 0.0) & (m2 == 0.0) & (h3 > 0.0) & (stig == 0.0),
-        -(4.0 / 3.0) * h3 * jnp.sin(3.0 * phi) + h4 * jnp.cos(4.0 * phi)
-        + 4.0 * h4 * fs_h3h4,
-        0.0
-    )
-
-    # Select: ELL1H lsc if stig > 0 (H3+STIGMA), else standard/harmonic.
-    # No stig<=1 bound: matches PINT delayS_H3_STIGMA_exact for any STIGMA
-    # (see combined.py:branch_ell1 for the J1902-5105 STIG=1.154 case).
-    shapiro_delay = jnp.where(
-        stig > 0.0,
-        shapiro_ell1h,
-        shapiro_standard + shapiro_harmonic
-    )
+    shapiro_delay = _ell1_shapiro_delay(phi, sini, m2, h3, h4, stig, nharm)
 
     return roemer_delay + einstein_delay + shapiro_delay
 
@@ -1567,77 +1596,15 @@ def compute_binary_derivatives_ell1(
             derivatives[param] = d_shapiro_d_M2(phi, sini)
         
         # =================================================================
-        # H3 derivative (orthometric Shapiro - ELL1H model)
+        # H3, H4, STIG derivatives (orthometric Shapiro - ELL1H model)
         # =================================================================
-        elif param_upper == 'H3':
-            h3_val = float(params.get('H3', 0.0))
-            h4_val = float(params.get('H4', 0.0))
-            stig_val = float(params.get('STIG', params.get('STIGMA', 0.0)))
-            
-            if stig_val > 0.0 and stig_val <= 1.0:
-                # H3/STIG parameterization — valid STIG
-                sini_from_stig = 2 * stig_val / (1 + stig_val**2)
-                dM2_dH3 = 1.0 / (stig_val**3 * T_SUN)
-                derivatives[param] = d_shapiro_d_M2(phi, sini_from_stig) * dM2_dH3
-            elif h4_val > 0.0 and h3_val > 0.0 and (h4_val / h3_val) <= 1.0:
-                # H3/H4 parameterization — valid STIG = H4/H3 ∈ (0, 1]
-                h3h4_denom = h3_val**2 + h4_val**2
-                sini_h3h4 = 2.0 * h3_val * h4_val / h3h4_denom
-                m2_h3h4 = h3_val**4 / (h4_val**3 * T_SUN)
-                dM2_dH3 = 4.0 * h3_val**3 / (h4_val**3 * T_SUN)
-                dSINI_dH3 = 2.0 * h4_val * (h4_val**2 - h3_val**2) / h3h4_denom**2
-                derivatives[param] = (d_shapiro_d_M2(phi, sini_h3h4) * dM2_dH3 +
-                                      d_shapiro_d_SINI(phi, sini_h3h4, m2_h3h4) * dSINI_dH3)
-            else:
-                # Harmonic expansion: d/dH3[-(4/3)*H3*sin(3Φ) + H4*cos(4Φ)]
-                derivatives[param] = -(4.0 / 3.0) * jnp.sin(3.0 * phi)
-        
-        # =================================================================
-        # H4 derivative (orthometric Shapiro - H3/H4 parameterization)
-        # =================================================================
-        elif param_upper == 'H4':
-            h3_val = float(params.get('H3', 0.0))
-            h4_val = float(params.get('H4', 0.0))
-            if h3_val > 0.0 and h4_val > 0.0 and (h4_val / h3_val) <= 1.0:
-                # Valid STIG = H4/H3 ∈ (0, 1] — use chain rule through SINI/M2
-                h3h4_denom = h3_val**2 + h4_val**2
-                sini_h3h4 = 2.0 * h3_val * h4_val / h3h4_denom
-                m2_h3h4 = h3_val**4 / (h4_val**3 * T_SUN)
-                dM2_dH4 = -3.0 * m2_h3h4 / h4_val
-                dSINI_dH4 = 2.0 * h3_val * (h3_val**2 - h4_val**2) / h3h4_denom**2
-                derivatives[param] = (d_shapiro_d_M2(phi, sini_h3h4) * dM2_dH4 +
-                                      d_shapiro_d_SINI(phi, sini_h3h4, m2_h3h4) * dSINI_dH4)
-            else:
-                # Harmonic expansion: d/dH4[-(4/3)*H3*sin(3Φ) + H4*cos(4Φ)]
-                derivatives[param] = jnp.cos(4.0 * phi)
-        
-        # =================================================================
-        # STIG derivative (orthometric Shapiro - ELL1H model)
-        # =================================================================
-        elif param_upper in ('STIG', 'STIGMA'):
-            # Orthometric parameterization:
-            #   SINI = 2 * STIG / (1 + STIG^2)
-            #   M2 = H3 / (STIG^3 * T_SUN)
-            # d(delay)/d(STIG) = d(delay)/d(M2) * d(M2)/d(STIG) 
-            #                  + d(delay)/d(SINI) * d(SINI)/d(STIG)
-            h3_val = float(params.get('H3', 0.0))
-            stig_val = float(params.get('STIG', params.get('STIGMA', 0.0)))
-            
-            if stig_val != 0 and h3_val != 0:
-                stig2 = stig_val**2
-                sini_from_stig = 2 * stig_val / (1 + stig2)
-                m2_from_h3 = h3_val / (stig_val**3 * T_SUN)
-                
-                # Chain rule terms
-                dM2_dSTIG = -3 * m2_from_h3 / stig_val
-                dSINI_dSTIG = 2 * (1 - stig2) / (1 + stig2)**2
-                
-                deriv = (d_shapiro_d_M2(phi, sini_from_stig) * dM2_dSTIG + 
-                        d_shapiro_d_SINI(phi, sini_from_stig, m2_from_h3) * dSINI_dSTIG)
-                derivatives[param] = deriv
-            else:
-                derivatives[param] = jnp.zeros(n_toas)
-        
+        elif param_upper in ('H3', 'H4', 'STIG', 'STIGMA'):
+            derivatives[param] = d_ell1h_shapiro(
+                phi, param_upper,
+                float(params.get('H3', 0.0)), float(params.get('H4', 0.0)),
+                float(params.get('STIG', params.get('STIGMA', 0.0))),
+                float(params.get('NHARMS', params.get('NHARM', 4.0)) or 4.0))
+
         # =================================================================
         # EPS1DOT derivative
         # =================================================================
